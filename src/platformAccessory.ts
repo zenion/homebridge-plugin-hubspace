@@ -1,177 +1,178 @@
-import { Service, PlatformAccessory, CharacteristicValue } from 'homebridge'
-import { HubSpace, HubSpaceConfig } from './hubspace'
+import { CharacteristicValue, PlatformAccessory, Service } from 'homebridge'
 
 import { HubspaceHomebridgePlatform } from './platform'
+import { describeError } from './errors'
+import { HubSpaceDevice } from './hubspace'
+import {
+  PowerControl,
+  findStateEntry,
+  findStateValue,
+  hasFunction,
+  instanceLabel,
+  parseBrightness,
+  parsePower,
+  powerControls,
+  setLocalStateValue,
+} from './deviceModel'
+
+interface ServiceBinding {
+  control: PowerControl
+  service: Service
+  hasBrightness: boolean
+}
 
 /**
- * Platform Accessory
- * An instance of this class is created for each accessory your platform registers
- * Each accessory may expose multiple services of different service types.
+ * One Hubspace device in HomeKit. HomeKit reads come from the state saved by the platform's last check,
+ * so they answer instantly; changes are sent to Hubspace straight away.
  */
 export class HubspacePlatformAccessory {
-  private service: Service
-  private hsConfig: HubSpaceConfig
+  private device: HubSpaceDevice
+  private reachable = false
+  private readonly bindings: ServiceBinding[] = []
 
-  /**
-   * These are just used to create a working example
-   * You should implement your own code to track the state of your accessory
-   */
-  private state = {
-    on: false,
-    brightness: 100,
-    mode: '',
-    rgb: [0, 0, 0],
-  }
+  constructor(
+    private readonly platform: HubspaceHomebridgePlatform,
+    private readonly accessory: PlatformAccessory,
+  ) {
+    this.device = accessory.context.device as HubSpaceDevice
+    const { Service: S, Characteristic: C } = this.platform
 
-  constructor(private readonly platform: HubspaceHomebridgePlatform, private readonly accessory: PlatformAccessory) {
-    this.hsConfig = {
-      username: this.platform.config.username,
-      password: this.platform.config.password,
-      refreshToken: this.platform.config.refreshToken,
-      accountId: this.platform.config.accountId,
-    }
-    // set accessory information
+    const info = this.device.description?.device ?? {}
     this.accessory
-      .getService(this.platform.Service.AccessoryInformation)!
-      .setCharacteristic(this.platform.Characteristic.Manufacturer, this.accessory.context.device.description.device.manufacturerName)
-      .setCharacteristic(this.platform.Characteristic.Model, this.accessory.context.device.description.device.model)
+      .getService(S.AccessoryInformation)!
+      .setCharacteristic(C.Manufacturer, info.manufacturerName || 'Hubspace')
+      .setCharacteristic(C.Model, info.model || info.defaultName || 'Hubspace device')
+      .setCharacteristic(C.SerialNumber, this.device.deviceId || this.device.id)
 
-    // get the LightBulb service if it exists, otherwise create a new LightBulb service
-    // you can create multiple services for each accessory
-    this.service = this.accessory.getService(this.platform.Service.Lightbulb) || this.accessory.addService(this.platform.Service.Lightbulb)
+    const controls = powerControls(this.device)
+    const brightnessSupported = hasFunction(this.device, 'brightness')
+    const keep = new Set<Service>()
 
-    // set the service name, this is what is displayed as the default name on the Home app
-    // in this example we are using the name we stored in the `accessory.context` in the `discoverDevices` method.
-    this.service.setCharacteristic(this.platform.Characteristic.Name, accessory.context.device.friendlyName)
+    for (const control of controls) {
+      const serviceType = this.serviceTypeFor(control)
+      // A device with a single power control keeps the unnamed service earlier versions created.
+      const subtype = controls.length > 1 ? control.instance || 'default' : undefined
+      const name =
+        controls.length > 1 && control.instance
+          ? `${this.device.friendlyName} ${instanceLabel(control.instance)}`
+          : this.device.friendlyName
 
-    // each service must implement at-minimum the "required characteristics" for the given service type
-    // see https://developers.homebridge.io/#/service/Lightbulb
+      const service = subtype
+        ? this.accessory.getServiceById(serviceType, subtype) || this.accessory.addService(serviceType, name, subtype)
+        : this.accessory.getService(serviceType) || this.accessory.addService(serviceType, name)
+      service.setCharacteristic(C.Name, name)
+      keep.add(service)
 
-    // register handlers for the On/Off Characteristic
-    this.service
-      .getCharacteristic(this.platform.Characteristic.On)
-      .onSet(this.setOn.bind(this)) // SET - bind to the `setOn` method below
-      .onGet(this.getOn.bind(this)) // GET - bind to the `getOn` method below
+      service
+        .getCharacteristic(C.On)
+        .onGet(() => this.getPower(control))
+        .onSet((value) => this.setPower(control, value))
 
-    // register handlers for the Brightness Characteristic
-    this.service
-      .getCharacteristic(this.platform.Characteristic.Brightness)
-      .onSet(this.setBrightness.bind(this))
-      .onGet(this.getBrightness.bind(this))
+      const hasBrightness = control.kind === 'light' && brightnessSupported
+      if (hasBrightness) {
+        service
+          .getCharacteristic(C.Brightness)
+          .onGet(() => this.getBrightness(control))
+          .onSet((value) => this.setBrightness(control, value))
+      } else if (service.testCharacteristic(C.Brightness)) {
+        // Earlier versions added Brightness to every device.
+        service.removeCharacteristic(service.getCharacteristic(C.Brightness))
+      }
 
-    // this.service.getCharacteristic(this.platform.Characteristic.Hue).onSet(this.setHue.bind(this))
-    // this.service.getCharacteristic(this.platform.Characteristic.Saturation).onSet(this.setSaturation.bind(this))
+      this.bindings.push({ control, service, hasBrightness })
+    }
 
-    /**
-     * Creating multiple services of the same type.
-     *
-     * To avoid "Cannot add a Service with the same UUID another Service without also defining a unique 'subtype' property." error,
-     * when creating multiple services of the same type, you need to use the following syntax to specify a name and subtype id:
-     * this.accessory.getService('NAME') || this.accessory.addService(this.platform.Service.Lightbulb, 'NAME', 'USER_DEFINED_SUBTYPE_ID');
-     *
-     * The USER_DEFINED_SUBTYPE must be unique to the platform accessory (if you platform exposes multiple accessories, each accessory
-     * can use the same sub type id.)
-     */
-
-    // // Example: add two "motion sensor" services to the accessory
-    // const motionSensorOneService =
-    //   this.accessory.getService('Motion Sensor One Name') ||
-    //   this.accessory.addService(this.platform.Service.MotionSensor, 'Motion Sensor One Name', 'YourUniqueIdentifier-1')
-
-    // const motionSensorTwoService =
-    //   this.accessory.getService('Motion Sensor Two Name') ||
-    //   this.accessory.addService(this.platform.Service.MotionSensor, 'Motion Sensor Two Name', 'YourUniqueIdentifier-2')
-
-    /**
-     * Updating characteristics values asynchronously.
-     *
-     * Example showing how to update the state of a Characteristic asynchronously instead
-     * of using the `on('get')` handlers.
-     * Here we change update the motion sensor trigger states on and off every 10 seconds
-     * the `updateCharacteristic` method.
-     *
-     */
-    // let motionDetected = false
-    // setInterval(() => {
-    //   // EXAMPLE - inverse the trigger
-    //   motionDetected = !motionDetected
-
-    //   // push the new value to HomeKit
-    //   motionSensorOneService.updateCharacteristic(this.platform.Characteristic.MotionDetected, motionDetected)
-    //   motionSensorTwoService.updateCharacteristic(this.platform.Characteristic.MotionDetected, !motionDetected)
-
-    //   this.platform.log.debug('Triggering motionSensorOneService:', motionDetected)
-    //   this.platform.log.debug('Triggering motionSensorTwoService:', !motionDetected)
-    // }, 10000)
+    // Remove services left over from earlier versions, which showed every device as a light.
+    for (const service of [...this.accessory.services]) {
+      if (service.UUID !== S.AccessoryInformation.UUID && !keep.has(service)) {
+        this.accessory.removeService(service)
+      }
+    }
   }
 
-  /**
-   * Handle "SET" requests from HomeKit
-   * These are sent when the user changes the state of an accessory, for example, turning on a Light bulb.
-   */
-  async setOn(value: CharacteristicValue) {
-    const hs = new HubSpace(this.hsConfig)
-    await hs.setDeviceFunctionState(this.accessory.context.device.friendlyName, 'power', value ? 'on' : 'off')
-    this.state.on = value as boolean
-    this.platform.log.debug('Set Characteristic On ->', value)
+  /** Called by the platform with the latest state from Hubspace. */
+  update(device: HubSpaceDevice) {
+    this.device = device
+    this.reachable = true
+    const C = this.platform.Characteristic
+    for (const { control, service, hasBrightness } of this.bindings) {
+      const on = parsePower(findStateValue(device, 'power', control.instance))
+      if (on !== undefined) {
+        service.updateCharacteristic(C.On, on)
+      }
+      if (hasBrightness) {
+        const brightness = parseBrightness(findStateValue(device, 'brightness', control.instance))
+        if (brightness !== undefined) {
+          service.updateCharacteristic(C.Brightness, brightness)
+        }
+      }
+    }
   }
 
-  /**
-   * Handle the "GET" requests from HomeKit
-   * These are sent when HomeKit wants to know the current state of the accessory, for example, checking if a Light bulb is on.
-   *
-   * GET requests should return as fast as possbile. A long delay here will result in
-   * HomeKit being unresponsive and a bad user experience in general.
-   *
-   * If your device takes time to respond you should update the status of your device
-   * asynchronously instead using the `updateCharacteristic` method instead.
-
-   * @example
-   * this.service.updateCharacteristic(this.platform.Characteristic.On, true)
-   */
-  async getOn(): Promise<CharacteristicValue> {
-    const h = new HubSpace(this.hsConfig)
-    const currentState = await h.getDeviceFunctionState(this.accessory.context.device.friendlyName, 'power')
-    const isOn = currentState.state?.value === 'on' ? true : false
-
-    this.platform.log.debug('Get Characteristic On ->', isOn)
-
-    // if you need to return an error to show the device as "Not Responding" in the Home app:
-    // throw new this.platform.api.hap.HapStatusError(this.platform.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
-
-    return isOn
+  markUnreachable() {
+    this.reachable = false
   }
 
-  /**
-   * Handle "SET" requests from HomeKit
-   * These are sent when the user changes the state of an accessory, for example, changing the Brightness
-   */
-  async setBrightness(value: CharacteristicValue) {
-    const h = new HubSpace(this.hsConfig)
-    if (value === 0) {
+  private serviceTypeFor(
+    control: PowerControl,
+  ): typeof Service.Lightbulb | typeof Service.Fan | typeof Service.Outlet | typeof Service.Switch {
+    const S = this.platform.Service
+    switch (control.kind) {
+      case 'light':
+        return S.Lightbulb
+      case 'fan':
+        return S.Fan
+      case 'outlet':
+        return S.Outlet
+      default:
+        return S.Switch
+    }
+  }
+
+  private notResponding() {
+    const { HapStatusError, HAPStatus } = this.platform.api.hap
+    return new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+  }
+
+  private getPower(control: PowerControl): CharacteristicValue {
+    if (!this.reachable) {
+      throw this.notResponding()
+    }
+    return parsePower(findStateValue(this.device, 'power', control.instance)) ?? false
+  }
+
+  private async setPower(control: PowerControl, value: CharacteristicValue) {
+    const power = value ? 'on' : 'off'
+    await this.send(`turn ${power}`, [{ functionClass: 'power', functionInstance: control.instance, value: power }])
+    setLocalStateValue(this.device, 'power', control.instance, power)
+  }
+
+  private getBrightness(control: PowerControl): CharacteristicValue {
+    if (!this.reachable) {
+      throw this.notResponding()
+    }
+    return parseBrightness(findStateValue(this.device, 'brightness', control.instance)) ?? 100
+  }
+
+  private async setBrightness(control: PowerControl, value: CharacteristicValue) {
+    const brightness = parseBrightness(value) ?? 0
+    if (brightness === 0) {
+      // HomeKit uses brightness 0 to mean off.
+      await this.setPower(control, false)
       return
     }
-    await h.setDeviceFunctionState(this.accessory.context.device.friendlyName, 'brightness', value as number)
-    this.state.brightness = value as number
-
-    this.platform.log.debug('Set Characteristic Brightness -> ', value)
+    const instance = findStateEntry(this.device, 'brightness', control.instance)?.functionInstance ?? ''
+    await this.send(`set brightness to ${brightness}%`, [{ functionClass: 'brightness', functionInstance: instance, value: brightness }])
+    setLocalStateValue(this.device, 'brightness', instance, brightness)
   }
 
-  async getBrightness(): Promise<CharacteristicValue> {
-    const h = new HubSpace(this.hsConfig)
-    const currentState = await h.getDeviceFunctionState(this.accessory.context.device.friendlyName, 'brightness')
-    const brightness = currentState.state?.value
-
-    this.platform.log.debug('Get Characteristic Brightness -> ', brightness)
-
-    return brightness
+  private async send(action: string, values: Parameters<HubspaceHomebridgePlatform['setDeviceState']>[1]) {
+    try {
+      await this.platform.setDeviceState(this.device, values)
+      this.platform.log.debug(`${this.device.friendlyName}: ${action}`)
+    } catch (err) {
+      this.platform.log.error(`${this.device.friendlyName}: could not ${action}: ${describeError(err)}`)
+      throw this.notResponding()
+    }
   }
-
-  // async setHue(value: CharacteristicValue) {
-  //   this.platform.log.debug('Hue Set -> ', value)
-  // }
-
-  // async setSaturation(value: CharacteristicValue) {
-  //   this.platform.log.debug('Saturation Set -> ', value)
-  // }
 }

@@ -2,6 +2,7 @@
   "pluginAlias": "hubspace",
   "pluginType": "platform",
   "singular": true,
+  "headerDisplay": "Control Hubspace (Home Depot) lights, fans, outlets and switches from HomeKit. Sign in with the same email and password you use in the Hubspace app.",
   "schema": {
     "type": "object",
     "properties": {
@@ -9,31 +10,29 @@
         "title": "Name",
         "type": "string",
         "required": true,
-        "default": "Hubspace Platform"
+        "default": "Hubspace"
       },
       "username": {
-        "title": "Username",
+        "title": "Hubspace email",
         "type": "string",
-        "required": true,
-        "default": ""
+        "format": "email",
+        "required": true
       },
       "password": {
-        "title": "Password",
+        "title": "Hubspace password",
         "type": "string",
         "required": true,
-        "default": ""
+        "x-schema-form": {
+          "type": "password"
+        }
       },
-      "accessToken": {
-        "title": "Refresh Token",
-        "type": "string",
-        "required": false,
-        "default": ""
-      },
-      "accountId": {
-        "title": "Account ID",
-        "type": "string",
-        "required": false,
-        "default": ""
+      "pollingInterval": {
+        "title": "Check for changes every (seconds)",
+        "description": "How often to read device state from Hubspace, to pick up changes made in the Hubspace app or at the switch. Minimum 10.",
+        "type": "integer",
+        "default": 30,
+        "minimum": 10,
+        "maximum": 3600
       }
     }
   }
